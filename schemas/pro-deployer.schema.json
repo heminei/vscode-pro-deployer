@@ -1,0 +1,192 @@
+{
+    "$schema": "http://json-schema.org/draft-07/schema#",
+    "title": "PRO Deployer config",
+    "type": "object",
+    "allowComments": true,
+    "allowTrailingCommas": true,
+    "properties": {
+        "enableStatusBarItem": {
+            "type": "boolean",
+            "default": true,
+            "description": "Show the extension status bar item."
+        },
+        "enableQuickPick": {
+            "type": "boolean",
+            "default": true,
+            "description": "Show a progress notification when an upload/delete runs or fails."
+        },
+        "uploadOnSave": {
+            "type": "boolean",
+            "default": true,
+            "description": "Upload changed files to the active targets automatically."
+        },
+        "autoDelete": {
+            "type": "boolean",
+            "default": true,
+            "description": "Delete files/folders from the active targets when they are deleted locally."
+        },
+        "checkGitignore": {
+            "type": "boolean",
+            "default": false,
+            "description": "Skip files that are ignored in .gitignore."
+        },
+        "respectIgnoreOnDownload": {
+            "type": "boolean",
+            "default": false,
+            "description": "Apply ignore/include/checkGitignore to directory downloads."
+        },
+        "concurrency": {
+            "type": "integer",
+            "minimum": 0,
+            "default": 5,
+            "description": "Maximum number of concurrent actions per target. 0 means unlimited."
+        },
+        "activeTargets": {
+            "type": "array",
+            "items": { "type": "string" },
+            "default": [],
+            "description": "Names of the targets used for automatic upload/delete."
+        },
+        "ignore": {
+            "type": "array",
+            "items": { "type": "string" },
+            "default": [".git/**/*", ".vscode/**/*"],
+            "description": "Micromatch patterns, relative to the workspace folder, that are never uploaded/deleted."
+        },
+        "include": {
+            "type": "array",
+            "items": { "type": "string" },
+            "default": [],
+            "description": "Micromatch whitelist for auto upload/delete. Empty means all files."
+        },
+        "targets": {
+            "type": "array",
+            "description": "FTP/SFTP targets.",
+            "items": { "$ref": "#/definitions/target" }
+        }
+    },
+    "definitions": {
+        "target": {
+            "type": "object",
+            "required": ["name", "type", "host"],
+            "properties": {
+                "name": {
+                    "type": "string",
+                    "minLength": 1,
+                    "description": "Unique name of the target. Referenced from activeTargets."
+                },
+                "type": {
+                    "type": "string",
+                    "enum": ["ftp", "sftp"],
+                    "description": "Protocol of the target."
+                },
+                "host": {
+                    "type": "string",
+                    "description": "Server hostname."
+                },
+                "port": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": 65535,
+                    "description": "Server port. Defaults to 21 (FTP) or 22 (SFTP)."
+                },
+                "user": {
+                    "type": "string",
+                    "description": "Username."
+                },
+                "password": {
+                    "type": "string",
+                    "markdownDescription": "Password. Use `${secret:NAME}` to read it from the OS keychain."
+                },
+                "dir": {
+                    "type": "string",
+                    "default": "/",
+                    "description": "Remote directory that receives the files."
+                },
+                "baseDir": {
+                    "type": "string",
+                    "default": "/",
+                    "description": "Local sub-directory the files are uploaded from (e.g. \"/dist\")."
+                },
+                "keepaliveIntervalMs": {
+                    "type": "integer",
+                    "minimum": 0,
+                    "default": 10000,
+                    "description": "Keepalive interval in milliseconds."
+                },
+                "preserveMtime": {
+                    "type": "boolean",
+                    "default": false,
+                    "description": "Set the remote modification time to the local one after upload. FTP needs MFMT support on the server."
+                },
+                "privateKey": {
+                    "type": ["string", "null"],
+                    "description": "SFTP only. Path to the private key file."
+                },
+                "passphrase": {
+                    "type": ["string", "null"],
+                    "markdownDescription": "SFTP only. Passphrase of the private key. Use `${secret:NAME}` to read it from the OS keychain."
+                },
+                "useAuthAgent": {
+                    "type": "boolean",
+                    "default": false,
+                    "description": "SFTP only. Authenticate over the SSH agent."
+                },
+                "authAgentPath": {
+                    "type": ["string", "null"],
+                    "markdownDescription": "SFTP only. Path of the SSH agent socket. Falls back to `${env:SSH_AUTH_SOCK}`."
+                },
+                "hostFingerprint": {
+                    "type": ["string", "null"],
+                    "markdownDescription": "SFTP only. Expected host key fingerprint, `SHA256:...` (OpenSSH) or hex. The connection is refused on mismatch."
+                },
+                "transferDataType": {
+                    "type": "string",
+                    "enum": ["binary", "ascii"],
+                    "default": "binary",
+                    "description": "FTP only. Transfer mode."
+                },
+                "secure": {
+                    "enum": [false, true, "implicit"],
+                    "default": false,
+                    "description": "FTP only. true = explicit FTPS (AUTH TLS), \"implicit\" = implicit FTPS (port 990)."
+                },
+                "secureOptions": {
+                    "type": "object",
+                    "description": "FTP only. TLS options.",
+                    "properties": {
+                        "rejectUnauthorized": {
+                            "type": "boolean",
+                            "default": true,
+                            "description": "Reject invalid certificates. Set to false only for self-signed certificates."
+                        }
+                    }
+                }
+            },
+            "defaultSnippets": [
+                {
+                    "label": "SFTP target",
+                    "body": {
+                        "name": "${1:My SFTP}",
+                        "type": "sftp",
+                        "host": "${2:example.com}",
+                        "user": "${3:user}",
+                        "password": "${4:\\${secret:my-sftp\\}}",
+                        "dir": "${5:/public_html}"
+                    }
+                },
+                {
+                    "label": "FTP target",
+                    "body": {
+                        "name": "${1:My FTP}",
+                        "type": "ftp",
+                        "host": "${2:example.com}",
+                        "user": "${3:user}",
+                        "password": "${4:\\${secret:my-ftp\\}}",
+                        "dir": "${5:/public_html}"
+                    }
+                }
+            ]
+        }
+    }
+}

@@ -25,6 +25,7 @@ PRO Deployer - Simple and powerful SFTP/FTP deployer. Support **concurrency** up
 - upload to specific target via keybinding
 - browse the remote file system to pick a target's `dir` (CodeLens above `dir` in the config or `PRO Deployer: Browse Remote Directory...`)
 - **dynamic configuration variables** - use `${workspaceFolderBasename}`, `${workspaceFolder}`, `${userHome}`, `${env:VAR}` in configuration values
+- **config schema** - autocomplete, validation, hover docs and target snippets in `.vscode/pro-deployer.json`
 
 ## Donation
 

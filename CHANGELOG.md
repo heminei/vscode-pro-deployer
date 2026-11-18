@@ -4,6 +4,11 @@ All notable changes to the "pro-deployer" extension will be documented in this f
 
 Check [Keep a Changelog](http://keepachangelog.com/) for recommendations on how to structure this file.
 
+## [3.8.0]
+
+- added a JSON schema for `.vscode/pro-deployer.json`: autocomplete, validation, hover docs and target snippets.
+- fixed `Upload` on a manually selected folder doing nothing when the folder is in `.gitignore` or is not matched by `include`: a folder picked explicitly is now uploaded with all its files regardless of `.gitignore` and `include` (`ignore` still applies).
+
 ## [3.7.0]
 
 - **breaking:** FTPS certificates are now validated by default (`secureOptions.rejectUnauthorized` defaults to `true`). Set it to `false` for servers with a self-signed certificate.

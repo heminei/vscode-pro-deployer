@@ -109,12 +109,41 @@ export class Extension {
 
     public static getDownloadIgnoreMode(args: any[], target: { getWorkspaceFolder(): vscode.WorkspaceFolder }) {
         const explicit = args.some((arg) => arg === Extension.filterIgnoredArg);
-        const configured = Configs.getWorkspaceConfigs(target.getWorkspaceFolder().uri)?.respectIgnoreOnDownload === true;
+        const configured =
+            Configs.getWorkspaceConfigs(target.getWorkspaceFolder().uri)?.respectIgnoreOnDownload === true;
         // A file picked explicitly is only filtered by the explicit command; the config option affects bulk downloads.
         return { forFile: explicit, forDir: explicit || configured };
     }
 
-    public static isUriIgnored(uri: vscode.Uri, isDirectory: boolean = false, quiet: boolean = false): boolean {
+    // True when the directory itself, or everything inside it, is excluded by .gitignore
+    public static isDirGitignored(uri: vscode.Uri): boolean {
+        if (!Configs.getWorkspaceConfigs(uri).checkGitignore) {
+            return false;
+        }
+        const relativePath = vscode.workspace.asRelativePath(uri, false);
+        const gitignore = Extension.getGitignore(uri);
+        return !!gitignore && (gitignore.denies(relativePath) || gitignore.denies(relativePath + "/__dir__"));
+    }
+
+    public static async listFilesRecursive(dir: vscode.Uri): Promise<vscode.Uri[]> {
+        const result: vscode.Uri[] = [];
+        for (const [name, type] of await vscode.workspace.fs.readDirectory(dir)) {
+            const child = vscode.Uri.joinPath(dir, name);
+            if (type & vscode.FileType.Directory) {
+                result.push(...(await Extension.listFilesRecursive(child)));
+            } else {
+                result.push(child);
+            }
+        }
+        return result;
+    }
+
+    public static isUriIgnored(
+        uri: vscode.Uri,
+        isDirectory: boolean = false,
+        quiet: boolean = false,
+        pickedExplicitly: boolean = false,
+    ): boolean {
         const relativePath = vscode.workspace.asRelativePath(uri, false);
         const log = (message: string) => {
             if (!quiet) {
@@ -141,13 +170,13 @@ export class Extension {
             return true;
         }
         // A directory can't be tested against include patterns (e.g. "src/**/*.ts"), its files are tested instead.
-        if (!isDirectory && configs.include.length > 0) {
+        if (!isDirectory && !pickedExplicitly && configs.include.length > 0) {
             if (micromatch.isMatch(relativePath, configs.include, { dot: true }) === false) {
                 log("File/folder not included (include option): " + relativePath);
                 return true;
             }
         }
-        if (configs.checkGitignore) {
+        if (configs.checkGitignore && !pickedExplicitly) {
             if (Extension.getGitignore(uri)?.denies(relativePath)) {
                 log("File ignored (.gitignore): " + relativePath);
                 return true;
@@ -208,28 +237,46 @@ function queueUpload(target: TargetInterface, uri: vscode.Uri) {
 }
 
 function uploadUris(target: TargetInterface, uris: vscode.Uri[]) {
-    target.connect(() => {
-        uris.forEach(async (uri) => {
-            try {
-                if (await Extension.isLikeFile(uri)) {
-                    queueUpload(target, uri);
-                    return;
-                }
-                const folder = target.getWorkspaceFolder();
-                const relative = vscode.workspace.asRelativePath(uri, false);
-                const prefix = uri.path === folder.uri.path ? "" : relative + "/";
-                const files = await vscode.workspace.findFiles(new vscode.RelativePattern(folder, prefix + "**/*"));
-                files.forEach((file) => {
-                    // findFiles only knows files.exclude, so the extension's own ignore rules are applied here
-                    if (!Extension.isUriIgnored(file, false, true)) {
-                        queueUpload(target, file);
+    target.connect(
+        () => {
+            uris.forEach(async (uri) => {
+                try {
+                    if (await Extension.isLikeFile(uri)) {
+                        queueUpload(target, uri);
+                        return;
                     }
-                });
-            } catch (error) {
-                logFailure("Can't upload " + uri.path)(error);
-            }
-        });
-    }, logFailure("Can't connect to " + target.getName()));
+                    const folder = target.getWorkspaceFolder();
+                    const relative = vscode.workspace.asRelativePath(uri, false);
+                    const prefix = uri.path === folder.uri.path ? "" : relative + "/";
+                    // findFiles only knows files.exclude, so the extension's own ignore rules are applied here
+                    let pickedExplicitly = Extension.isDirGitignored(uri);
+                    let files = pickedExplicitly
+                        ? await Extension.listFilesRecursive(uri)
+                        : await vscode.workspace.findFiles(new vscode.RelativePattern(folder, prefix + "**/*"));
+                    let accepted = files.filter((file) => !Extension.isUriIgnored(file, false, true, pickedExplicitly));
+                    if (accepted.length === 0 && !pickedExplicitly) {
+                        // Rules (.gitignore/include) removed everything, so the folder was picked on purpose: upload it anyway
+                        pickedExplicitly = true;
+                        files = await Extension.listFilesRecursive(uri);
+                        accepted = files.filter((file) => !Extension.isUriIgnored(file, false, true, true));
+                    }
+                    Extension.appendLineToOutputChannel(
+                        "[INFO] Upload folder " +
+                            relative +
+                            ": " +
+                            accepted.length +
+                            " of " +
+                            files.length +
+                            " files queued",
+                    );
+                    accepted.forEach((file) => queueUpload(target, file));
+                } catch (error) {
+                    logFailure("Can't upload " + uri.path)(error);
+                }
+            });
+        },
+        logFailure("Can't connect to " + target.getName()),
+    );
 }
 
 async function deleteUri(target: TargetInterface, uri: vscode.Uri) {
@@ -256,7 +303,7 @@ async function confirmDelete(uris: vscode.Uri[], targetName: string): Promise<bo
     const answer = await vscode.window.showWarningMessage(
         "Delete " + uris.length + " item(s), including directories, from '" + targetName + "'? This can't be undone.",
         { modal: true },
-        "Delete"
+        "Delete",
     );
     return answer === "Delete";
 }
@@ -266,25 +313,34 @@ function deleteUris(target: TargetInterface, uris: vscode.Uri[]) {
         if (!confirmed) {
             return;
         }
-        target.connect(() => {
-            uris.forEach((uri) => {
-                deleteUri(target, uri).catch(logFailure("Can't delete " + uri.path));
-            });
-        }, logFailure("Can't connect to " + target.getName()));
+        target.connect(
+            () => {
+                uris.forEach((uri) => {
+                    deleteUri(target, uri).catch(logFailure("Can't delete " + uri.path));
+                });
+            },
+            logFailure("Can't connect to " + target.getName()),
+        );
     });
 }
 
 function downloadUris(target: TargetInterface, uris: vscode.Uri[], ignoreMode: { forFile: boolean; forDir: boolean }) {
-    target.connect(() => {
-        uris.forEach((uri) => {
-            Extension.isLikeFile(uri).then((isFile) => {
-                const download = isFile
-                    ? target.download(uri, undefined, ignoreMode.forFile)
-                    : target.downloadDir(uri, ignoreMode.forDir);
-                download.catch(logFailure("Can't download " + uri.path));
-            }, logFailure("Can't download " + uri.path));
-        });
-    }, logFailure("Can't connect to " + target.getName()));
+    target.connect(
+        () => {
+            uris.forEach((uri) => {
+                Extension.isLikeFile(uri).then(
+                    (isFile) => {
+                        const download = isFile
+                            ? target.download(uri, undefined, ignoreMode.forFile)
+                            : target.downloadDir(uri, ignoreMode.forDir);
+                        download.catch(logFailure("Can't download " + uri.path));
+                    },
+                    logFailure("Can't download " + uri.path),
+                );
+            });
+        },
+        logFailure("Can't connect to " + target.getName()),
+    );
 }
 
 function describeJob(job: QueueTask, target: TargetInterface, prefix = "") {
@@ -375,7 +431,7 @@ export function activate(context: vscode.ExtensionContext) {
                                     }, 500);
                                 });
                             });
-                        }
+                        },
                     );
                 }
             });
@@ -415,7 +471,7 @@ export function activate(context: vscode.ExtensionContext) {
                             " file: " +
                             vscode.workspace.asRelativePath(job.uri) +
                             ". Details: " +
-                            error
+                            error,
                     );
                 }
                 if (Extension.statusBarItem) {
@@ -454,22 +510,25 @@ export function activate(context: vscode.ExtensionContext) {
         }
 
         Targets.getActiveForUri(uri).forEach((target) => {
-            target.connect(() => {
-                deleteUri(target, uri).catch(logFailure("Can't delete " + uri.path));
-            }, logFailure("Can't connect to " + target.getName()));
+            target.connect(
+                () => {
+                    deleteUri(target, uri).catch(logFailure("Can't delete " + uri.path));
+                },
+                logFailure("Can't connect to " + target.getName()),
+            );
         });
     });
 
     const memFs = new MemFS();
     context.subscriptions.push(
-        vscode.workspace.registerFileSystemProvider("pro-deployer-fs", memFs, { isCaseSensitive: true })
+        vscode.workspace.registerFileSystemProvider("pro-deployer-fs", memFs, { isCaseSensitive: true }),
     );
 
     context.subscriptions.push(fileWatcher);
     context.subscriptions.push(
         vscode.commands.registerCommand("pro-deployer.generate-config-file", () => {
             Configs.generateConfigFile();
-        })
+        }),
     );
     context.subscriptions.push(
         vscode.commands.registerCommand("pro-deployer.set-secret", async () => {
@@ -495,9 +554,9 @@ export function activate(context: vscode.ExtensionContext) {
             await SecretManager.set(name, value);
             await Configs.reload();
             vscode.window.showInformationMessage(
-                "Secret saved. Use \"password\": \"${secret:" + name + "}\" in the config."
+                'Secret saved. Use "password": "${secret:' + name + '}" in the config.',
             );
-        })
+        }),
     );
     context.subscriptions.push(
         vscode.commands.registerCommand("pro-deployer.delete-secret", async () => {
@@ -513,25 +572,25 @@ export function activate(context: vscode.ExtensionContext) {
             await SecretManager.delete(name);
             await Configs.reload();
             vscode.window.showInformationMessage("Secret '" + name + "' deleted.");
-        })
+        }),
     );
     context.subscriptions.push(
         vscode.commands.registerCommand("pro-deployer.show-output-channel", () => {
             Extension.outputChannel?.show(true);
-        })
+        }),
     );
     context.subscriptions.push(
         vscode.languages.registerCodeLensProvider(
             { scheme: "file", pattern: "**/.vscode/pro-deployer.json" },
-            new DirCodeLensProvider()
-        )
+            new DirCodeLensProvider(),
+        ),
     );
     context.subscriptions.push(
         vscode.commands.registerCommand("pro-deployer.browse-remote-dir", (...args) => {
             const configFile = args[0] instanceof vscode.Uri ? args[0] : undefined;
             const targetIndex = configFile && typeof args[1] === "number" ? args[1] : undefined;
             return RemoteBrowser.run(configFile, targetIndex);
-        })
+        }),
     );
     context.subscriptions.push(
         vscode.commands.registerCommand("pro-deployer.cancel-all-actions", () => {
@@ -539,13 +598,13 @@ export function activate(context: vscode.ExtensionContext) {
                 item.getQueue().end();
             });
             vscode.window.showInformationMessage("All actions have been canceled");
-        })
+        }),
     );
     context.subscriptions.push(
         vscode.commands.registerCommand("pro-deployer.upload-to", (...args) => {
             const URIs = collectUris(args);
             const targetArg = args.find(
-                (arg) => typeof arg === "object" && arg !== null && typeof arg.target === "string"
+                (arg) => typeof arg === "object" && arg !== null && typeof arg.target === "string",
             );
             const targetName: string | undefined = targetArg?.target;
             if (URIs.length === 0) {
@@ -555,7 +614,7 @@ export function activate(context: vscode.ExtensionContext) {
 
             const folder = vscode.workspace.getWorkspaceFolder(URIs[0]) ?? Extension.getActiveWorkspaceFolder();
             const availableTargets = Targets.getItems().filter(
-                (item) => item.getWorkspaceFolder().uri.path === folder?.uri.path
+                (item) => item.getWorkspaceFolder().uri.path === folder?.uri.path,
             );
 
             if (targetName) {
@@ -573,7 +632,7 @@ export function activate(context: vscode.ExtensionContext) {
                     uploadUris(value.target, URIs);
                 }
             });
-        })
+        }),
     );
     context.subscriptions.push(
         vscode.commands.registerCommand("pro-deployer.upload", (...args) => {
@@ -590,7 +649,7 @@ export function activate(context: vscode.ExtensionContext) {
             }
 
             targets.forEach((target) => uploadUris(target, URIs));
-        })
+        }),
     );
     context.subscriptions.push(
         vscode.commands.registerCommand("pro-deployer.upload-all-open", () => {
@@ -615,21 +674,25 @@ export function activate(context: vscode.ExtensionContext) {
                 }
                 const target = value.target;
 
-                target.connect(() => {
-                    files.forEach((uri) => {
-                        if (
-                            target.getWorkspaceFolder().uri.path !== vscode.workspace.getWorkspaceFolder(uri)?.uri.path
-                        ) {
-                            Extension.appendLineToOutputChannel(
-                                "[INFO] File ignored, because is not from workspace. File: " + uri.path
-                            );
-                            return;
-                        }
-                        queueUpload(target, uri);
-                    });
-                }, logFailure("Can't connect to " + target.getName()));
+                target.connect(
+                    () => {
+                        files.forEach((uri) => {
+                            if (
+                                target.getWorkspaceFolder().uri.path !==
+                                vscode.workspace.getWorkspaceFolder(uri)?.uri.path
+                            ) {
+                                Extension.appendLineToOutputChannel(
+                                    "[INFO] File ignored, because is not from workspace. File: " + uri.path,
+                                );
+                                return;
+                            }
+                            queueUpload(target, uri);
+                        });
+                    },
+                    logFailure("Can't connect to " + target.getName()),
+                );
             });
-        })
+        }),
     );
     context.subscriptions.push(
         vscode.commands.registerCommand("pro-deployer.upload-all-uncommitted", async (...args) => {
@@ -664,24 +727,28 @@ export function activate(context: vscode.ExtensionContext) {
                 }
                 const target = value.target;
 
-                target.connect(() => {
-                    URIs.forEach((uri) => {
-                        if (Extension.isUriIgnored(uri)) {
-                            return;
-                        }
-                        if (
-                            target.getWorkspaceFolder().uri.path !== vscode.workspace.getWorkspaceFolder(uri)?.uri.path
-                        ) {
-                            Extension.appendLineToOutputChannel(
-                                "[INFO] File ignored, because is not from workspace. File: " + uri.path
-                            );
-                            return;
-                        }
-                        queueUpload(target, uri);
-                    });
-                }, logFailure("Can't connect to " + target.getName()));
+                target.connect(
+                    () => {
+                        URIs.forEach((uri) => {
+                            if (Extension.isUriIgnored(uri)) {
+                                return;
+                            }
+                            if (
+                                target.getWorkspaceFolder().uri.path !==
+                                vscode.workspace.getWorkspaceFolder(uri)?.uri.path
+                            ) {
+                                Extension.appendLineToOutputChannel(
+                                    "[INFO] File ignored, because is not from workspace. File: " + uri.path,
+                                );
+                                return;
+                            }
+                            queueUpload(target, uri);
+                        });
+                    },
+                    logFailure("Can't connect to " + target.getName()),
+                );
             });
-        })
+        }),
     );
     context.subscriptions.push(
         vscode.commands.registerCommand("pro-deployer.download", (...args) => {
@@ -697,12 +764,12 @@ export function activate(context: vscode.ExtensionContext) {
             }
 
             downloadUris(target, URIs, Extension.getDownloadIgnoreMode(args, target));
-        })
+        }),
     );
     context.subscriptions.push(
         vscode.commands.registerCommand("pro-deployer.download-filtered", (...args) => {
             return vscode.commands.executeCommand("pro-deployer.download", ...args, Extension.filterIgnoredArg);
-        })
+        }),
     );
     context.subscriptions.push(
         vscode.commands.registerCommand("pro-deployer.download-from", (...args) => {
@@ -720,12 +787,12 @@ export function activate(context: vscode.ExtensionContext) {
                 const target = value.target;
                 downloadUris(target, URIs, Extension.getDownloadIgnoreMode(args, target));
             });
-        })
+        }),
     );
     context.subscriptions.push(
         vscode.commands.registerCommand("pro-deployer.download-from-filtered", (...args) => {
             return vscode.commands.executeCommand("pro-deployer.download-from", ...args, Extension.filterIgnoredArg);
-        })
+        }),
     );
     context.subscriptions.push(
         vscode.commands.registerCommand("pro-deployer.download-all-files", (...args) => {
@@ -738,7 +805,7 @@ export function activate(context: vscode.ExtensionContext) {
 
             // Only targets of this workspace folder, or the remote would be downloaded into the wrong folder
             const items = targetQuickPickItems(
-                Targets.getItems().filter((item) => item.getWorkspaceFolder().uri.path === workspaceFolder.uri.path)
+                Targets.getItems().filter((item) => item.getWorkspaceFolder().uri.path === workspaceFolder.uri.path),
             );
             vscode.window.showQuickPick(items).then((value) => {
                 if (!value) {
@@ -748,18 +815,21 @@ export function activate(context: vscode.ExtensionContext) {
                 const target = value.target;
                 const ignoreMode = Extension.getDownloadIgnoreMode(args, target);
 
-                target.connect(() => {
-                    target
-                        .downloadDir(workspaceFolder.uri, ignoreMode.forDir)
-                        .catch(logFailure("Can't download " + workspaceFolder.uri.path));
-                }, logFailure("Can't connect to " + target.getName()));
+                target.connect(
+                    () => {
+                        target
+                            .downloadDir(workspaceFolder.uri, ignoreMode.forDir)
+                            .catch(logFailure("Can't download " + workspaceFolder.uri.path));
+                    },
+                    logFailure("Can't connect to " + target.getName()),
+                );
             });
-        })
+        }),
     );
     context.subscriptions.push(
         vscode.commands.registerCommand("pro-deployer.download-all-files-filtered", () => {
             return vscode.commands.executeCommand("pro-deployer.download-all-files", Extension.filterIgnoredArg);
-        })
+        }),
     );
     context.subscriptions.push(
         vscode.commands.registerCommand("pro-deployer.delete", (...args) => {
@@ -775,7 +845,7 @@ export function activate(context: vscode.ExtensionContext) {
             }
 
             deleteUris(target, URIs);
-        })
+        }),
     );
     context.subscriptions.push(
         vscode.commands.registerCommand("pro-deployer.delete-from", (...args) => {
@@ -790,7 +860,7 @@ export function activate(context: vscode.ExtensionContext) {
                     deleteUris(value.target, URIs);
                 }
             });
-        })
+        }),
     );
     context.subscriptions.push(
         vscode.commands.registerCommand("pro-deployer.diff-with", (...args) => {
@@ -814,20 +884,31 @@ export function activate(context: vscode.ExtensionContext) {
 
                 const target = value.target;
 
-                target.connect(() => {
-                    Extension.isLikeFile(uri).then((isFile) => {
-                        if (!isFile) {
-                            Extension.showErrorMessage("Can't diff directory");
-                            return;
-                        }
-                        const destination = vscode.Uri.parse("pro-deployer-fs:/" + vscode.workspace.asRelativePath(uri));
-                        target.download(uri, destination).then(() => {
-                            vscode.commands.executeCommand("vscode.diff", destination, uri);
-                        }, logFailure("Can't diff " + uri.path));
-                    }, logFailure("Can't diff " + uri.path));
-                }, logFailure("Can't connect to " + target.getName()));
+                target.connect(
+                    () => {
+                        Extension.isLikeFile(uri).then(
+                            (isFile) => {
+                                if (!isFile) {
+                                    Extension.showErrorMessage("Can't diff directory");
+                                    return;
+                                }
+                                const destination = vscode.Uri.parse(
+                                    "pro-deployer-fs:/" + vscode.workspace.asRelativePath(uri),
+                                );
+                                target.download(uri, destination).then(
+                                    () => {
+                                        vscode.commands.executeCommand("vscode.diff", destination, uri);
+                                    },
+                                    logFailure("Can't diff " + uri.path),
+                                );
+                            },
+                            logFailure("Can't diff " + uri.path),
+                        );
+                    },
+                    logFailure("Can't connect to " + target.getName()),
+                );
             });
-        })
+        }),
     );
 }
 
